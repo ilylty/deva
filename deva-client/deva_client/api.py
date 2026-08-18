@@ -9,6 +9,9 @@ from urllib.parse import urlencode
 
 log = logging.getLogger("deva.cli")
 
+# Cloudflare 免费套餐会拦截 Python-urllib 默认 UA (error 1010), 用自定义 UA 绕过
+CLIENT_UA = "deva-client/0.2.0"
+
 
 class DevaError(Exception):
     pass
@@ -25,7 +28,7 @@ class Client:
         if params:
             url += "?" + urlencode(params)
         data = None
-        headers = {"Authorization": f"Bearer {self.token}"}
+        headers = {"Authorization": f"Bearer {self.token}", "User-Agent": CLIENT_UA}
         if body is not None:
             data = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
@@ -108,6 +111,7 @@ class Client:
             headers={
                 "Authorization": f"Bearer {self.token}",
                 "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": CLIENT_UA,
             },
         )
         t0 = time.time()
@@ -146,7 +150,7 @@ class Client:
         """流式下载到 local_path, 返回 (size, content_type)。"""
         url = self.url + "/download?" + urlencode({"workspace": workspace, "path": path})
         req = urllib.request.Request(
-            url, method="GET", headers={"Authorization": f"Bearer {self.token}"}
+            url, method="GET", headers={"Authorization": f"Bearer {self.token}", "User-Agent": CLIENT_UA}
         )
         t0 = time.time()
         log.debug(">> GET %s -> %s", url, local_path)
@@ -185,7 +189,7 @@ class Client:
         url = self.url + "/exec"
         req = urllib.request.Request(
             url, data=json.dumps(body).encode(), method="POST",
-            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json", "User-Agent": CLIENT_UA},
         )
         log.debug(">> POST %s script=%s", url, script)
         try:
@@ -215,7 +219,7 @@ class Client:
         url = self.url + "/env/run"
         req = urllib.request.Request(
             url, data=json.dumps(body).encode(), method="POST",
-            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json", "User-Agent": CLIENT_UA},
         )
         log.debug(">> POST %s env=%s cmd=%s", url, name, cmd)
         try:
@@ -238,7 +242,7 @@ class Client:
         url = self.url + "/env/pip"
         req = urllib.request.Request(
             url, data=json.dumps(body).encode(), method="POST",
-            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json", "User-Agent": CLIENT_UA},
         )
         log.debug(">> POST %s env=%s action=%s", url, name, action)
         try:
@@ -262,7 +266,7 @@ class Client:
             params["tail"] = str(tail)
         url = self.url + f"/tasks/{task_id}/logs?" + urlencode(params)
         req = urllib.request.Request(
-            url, method="GET", headers={"Authorization": f"Bearer {self.token}"}
+            url, method="GET", headers={"Authorization": f"Bearer {self.token}", "User-Agent": CLIENT_UA}
         )
         log.debug(">> GET %s (follow)", url)
         try:

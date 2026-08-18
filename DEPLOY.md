@@ -89,6 +89,8 @@ nohup /opt/deva-venv/bin/python /opt/deva/server.py > /opt/deva/run.out 2>&1 &
 # 用 systemd (推荐生产) — 见附录 A
 ```
 
+> 服务端含 Windows 支持（分支 `windows-support`）：Windows venv 用 `Scripts\python.exe`，命令经 `cmd /c` 执行，kill 走 `taskkill /T`，无需 bash。见下方 *1.7 Windows 服务端部署*。
+
 启动后确认监听：
 
 ```bash
@@ -188,6 +190,46 @@ print("========================================")
 > - 若不想用 cloudflared，可把 `url` 直接设为 Colab 分配的 `https://<id>.gradio.live` 之类，原理相同。
 > - 第 2 步的 `raw` 地址需替换成你实际 repo 的 `server.py` 路径（见下方「客户端部署」前先把代码推到 GitHub）。
 > - **安全**：此 token 为示例值，生产请改成强随机串；Colab 公网暴露等于把机器执行权限交给持有 token 的人。
+
+### 1.8 Windows 服务端部署
+
+服务端在 `windows-support` 分支做了完整 Windows 适配：**不再依赖 bash / POSIX 进程组**。
+
+| 能力 | Linux (main) | Windows (windows-support) |
+|------|--------------|---------------------------|
+| 进程隔离 | `start_new_session` + `os.killpg` | `CREATE_NEW_PROCESS_GROUP` + `taskkill /T /F` |
+| shell 执行 | `bash -lc` | `cmd /c` |
+| venv 目录 | `bin/python` / `lib/pythonX.Y/site-packages` | `Scripts/python.exe` / `Lib/site-packages` |
+| GPU 查询 | `nvidia-smi` | `nvidia-smi`（Windows 也有） |
+| OS 上报 | 简单 system | `/health` 上报 Windows 10/11 详情（ProductName + DisplayVersion + Build） |
+
+```bash
+# 1) 安装 Python 3.10+（勾选 Add to PATH）
+
+# 2) 安装依赖
+py -m pip install fastapi uvicorn pydantic python-multipart
+
+# 3) 放置 deva-server/ 并写 config.json（用 Windows 路径）
+# config.json 示例：
+::
+{
+  "token": "d3vA-t0k3n-win-2026",
+  "host": "0.0.0.0",
+  "port": 27404,
+  "work_root": "C:/deva/workspaces",
+  "logs_dir": "C:/deva/logs",
+  "db_path": "C:/deva/tasks.db",
+  "manifests_dir": "C:/deva/manifests"
+}
+
+# 4) 启动
+start "deva" /min py C:\deva\server.py
+# 或前台: py C:\deva\server.py
+```
+
+可选：用 `nssm` 或计划任务把服务端做成 Windows 开机自启。暴露公网同样建议套 Cloudflare Tunnel。
+
+> **注意**：`deva exec` 的命令在 Windows 上走 `cmd /c`，因此写 POSIX 语法（`echo $HOME`、`ls`）不会工作；请写 Windows 命令（`dir`、`echo %PATH%`）。`deva status` 会显示服务端是 Windows 10 / 11 及具体版本。
 
 ---
 

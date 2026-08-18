@@ -11,6 +11,7 @@ import json
 import logging
 import logging.handlers
 import os
+import platform
 import sys
 import tarfile
 import tempfile
@@ -20,6 +21,8 @@ import threading
 import time
 import uuid
 from pathlib import Path
+
+IS_WINDOWS = os.name == "nt"
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
@@ -79,9 +82,113 @@ LOGS_DIR.mkdir(parents=True, exist_ok=True)
 MANIFESTS_DIR = Path(CFG.get("manifests_dir", str(Path(__file__).parent / "manifests")))
 MANIFESTS_DIR.mkdir(parents=True, exist_ok=True)
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 app = FastAPI(title="deva-server", version=VERSION)
+
+
+# ---------- 平台信息 ----------
+def venv_bin_dir(d: Path) -> str:
+    """venv 内可执行文件目录名: Windows=Scripts, 其它=bin。"""
+    return "Scripts" if IS_WINDOWS else "bin"
+
+
+def venv_python(d: Path) -> Path:
+    return d / venv_bin_dir(d) / "python.exe" if IS_WINDOWS else d / venv_bin_dir(d) / "python"
+
+
+def platform_info() -> dict:
+    """返回服务端 OS 详情。Windows 尽力给出 10/11 这样的发行版信息。"""
+    info = {
+        "os": platform.system(),          # Windows / Linux / Darwin
+        "release": platform.release(),    # e.g. 10 / 5.15.0
+        "version": platform.version(),
+        "machine": platform.machine(),    # AMD64 / x86_64 / aarch64
+        "detail": platform.platform(),
+    }
+    if IS_WINDOWS:
+        try:
+            rel, ver, sp, ptype = platform.win32_ver()
+            info["release"] = rel or platform.release()
+            info["win_ver"] = ver or ""
+            info["service_pack"] = sp or ""
+            info["product_type"] = ptype or ""
+        except Exception:
+            pass
+        # 从注册表读 DisplayVersion, 精确区分 10 / 11 (win32_ver 常都报 10)
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as k:
+                prod = winreg.QueryValueEx(k, "ProductName")[0]
+                info["product_name"] = prod
+                for attr in ("DisplayVersion", "CurrentBuild", "UBR"):
+                    try:
+                        info[attr] = str(winreg.QueryValueEx(k, attr)[0])
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+        # 组装人类可读发行版字符串; build >= 22000 的 "Windows 10 x" 实为 Windows 11
+        prod = info.get("product_name", "")
+        dver = info.get("DisplayVersion", "")
+        try:
+            build = int(info.get("CurrentBuild", "0"))
+        except (TypeError, ValueError):
+            build = 0
+        if build >= 22000 and prod.startswith("Windows 10"):
+            prod = "Windows 11" + prod[len("Windows 10"):]
+        if not prod and info.get("release") == "10":
+            prod = "Windows 10"
+        info["os_detail"] = " ".join(x for x in (prod, dver) if x).strip()
+    else:
+        info["os_detail"] = f"{info['os']} {info['release']} ({info['machine']})"
+    return info
+
+
+def popen_kwargs() -> dict:
+    """子进程启动参数: POSIX 独立会话; Windows 独立进程组 + 无控制台窗口。"""
+    if IS_WINDOWS:
+        return {
+            "creationflags": (
+                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+            )
+        }
+    return {"start_new_session": True}
+
+
+def shell_cmd_prefix() -> list:
+    """把用户 shell 命令包进平台默认 shell: POSIX bash -lc, Windows cmd /c。"""
+    return ["cmd", "/c"] if IS_WINDOWS else ["bash", "-lc"]
+
+
+def kill_proc_group(proc: subprocess.Popen, force: bool = False):
+    """终止整个进程组/树 (POSIX killpg / Windows taskkill /T /F)。"""
+    if proc.poll() is not None:
+        return
+    if IS_WINDOWS:
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True, timeout=15)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), 9 if force else 15)
+        if not force:
+            time.sleep(2)
+            if proc.poll() is None:
+                os.killpg(os.getpgid(proc.pid), 9)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 
 # ---------- 请求日志中间件 ----------
@@ -247,7 +354,7 @@ def env_dir(name: str) -> Path:
 
 def env_python(name: str) -> Path:
     d = env_dir(name)
-    cand = d / ("Scripts" if os.name == "nt" else "bin") / "python"
+    cand = venv_python(d)
     if not cand.exists():
         raise HTTPException(status_code=404, detail=f"环境 {name} 不存在或未初始化")
     return cand
@@ -260,7 +367,7 @@ def list_envs() -> list:
     for d in sorted(ENVS_DIR.iterdir()):
         if not d.is_dir():
             continue
-        py = d / ("Scripts" if os.name == "nt" else "bin") / "python"
+        py = venv_python(d)
         info = {"name": d.name, "exists": py.exists()}
         if py.exists():
             try:
@@ -295,7 +402,7 @@ class RunReq(BaseModel):
 # ---------- 路由 ----------
 @app.get("/health")
 def health():
-    return ok({"ok": True, "version": VERSION})
+    return ok({"ok": True, "version": VERSION, "platform": platform_info()})
 
 
 @app.post("/run")
@@ -335,7 +442,7 @@ def run(req: RunReq, _: None = Depends(auth)):
             stdout=logf,
             stderr=subprocess.STDOUT,
             env=env,
-            start_new_session=True,  # 独立进程组, 便于 kill 整组
+            **popen_kwargs(),  # 独立进程组/会话, 便于 kill 整组
         )
     except Exception as e:
         log.exception("submit task=%s failed to start: %s", task_id, e)
@@ -383,11 +490,11 @@ def exec_run(req: RunReq, _: None = Depends(auth)):
     cmd: list[str] = []
     env = os.environ.copy()
     if req.env:
-        # venv 模式: 把该环境的 bin 加到 PATH 前面, 让 python/pip 等指向 venv
-        bin_dir = str(env_dir(req.env) / ("Scripts" if os.name == "nt" else "bin"))
+        # venv 模式: 把该环境的 bin/Scripts 加到 PATH 前面, 让 python/pip 等指向 venv
+        bin_dir = str(env_dir(req.env) / venv_bin_dir(env_dir(req.env)))
         env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
     shell_cmd = req.script + (" " + " ".join(req.args) if req.args else "")
-    cmd += ["bash", "-lc", shell_cmd]
+    cmd += shell_cmd_prefix() + [shell_cmd]
     if req.gpu is not None:
         env["CUDA_VISIBLE_DEVICES"] = req.gpu
     log.info("exec task=%s script=%s cmd=%s", task_id, req.script, " ".join(cmd))
@@ -398,7 +505,7 @@ def exec_run(req: RunReq, _: None = Depends(auth)):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=env,
-            start_new_session=True,
+            **popen_kwargs(),
         )
     except Exception as e:
         log.exception("exec task=%s failed to start: %s", task_id, e)
@@ -427,10 +534,7 @@ def exec_run(req: RunReq, _: None = Depends(auth)):
             yield f"data: {json.dumps({'type': 'end', 'returncode': proc.returncode, 'status': status})}\n\n"
         except GeneratorExit:
             # 客户端断开, 终止进程组
-            try:
-                os.killpg(os.getpgid(proc.pid), 9)
-            except Exception:
-                pass
+            kill_proc_group(proc, force=True)
             with db() as c:
                 c.execute(
                     "UPDATE tasks SET status='killed', finished=? WHERE id=? AND status='running'",
@@ -516,14 +620,8 @@ def kill_task(task_id: str, _: None = Depends(auth)):
     with PROCS_LOCK:
         proc = PROCS.get(task_id)
     if proc and proc.poll() is None:
-        # kill 整个进程组 (start_new_session 创建的)
-        try:
-            os.killpg(os.getpgid(proc.pid), 15)
-            time.sleep(2)
-            if proc.poll() is None:
-                os.killpg(os.getpgid(proc.pid), 9)
-        except ProcessLookupError:
-            pass
+        # kill 整个进程组/树 (POSIX 进程组 / Windows 进程树)
+        kill_proc_group(proc)
         killed = True
     log.info("kill task=%s killed=%s", task_id, killed)
     return ok({"task_id": task_id, "killed": killed})
@@ -544,10 +642,7 @@ def _stream_proc(task_id: str, proc: subprocess.Popen, reason: str = "exec"):
             log.info("%s task=%s finished status=%s rc=%s", reason, task_id, status, proc.returncode)
             yield f"data: {json.dumps({'type': 'end', 'returncode': proc.returncode, 'status': status})}\n\n"
         except GeneratorExit:
-            try:
-                os.killpg(os.getpgid(proc.pid), 9)
-            except Exception:
-                pass
+            kill_proc_group(proc, force=True)
             log.info("%s task=%s client disconnected, killed", reason, task_id)
         finally:
             with PROCS_LOCK:
@@ -582,21 +677,24 @@ def env_ls(_: None = Depends(auth)):
 
 def _ensure_pip_in_venv(d: Path) -> bool:
     """确保 venv 内有 pip: 先用自身, 没有则用系统 pip 注入到 venv site-packages。"""
-    py = d / "bin" / "python"
+    py = venv_python(d)
     try:
         subprocess.run([str(py), "-m", "pip", "--version"], capture_output=True,
                        text=True, timeout=30, check=True)
         return True
     except Exception:
         pass
-    # 找 venv 的 site-packages 目录 (lib/pythonX.Y/site-packages)
-    lib = d / "lib"
-    if not lib.exists():
-        return False
-    sub = sorted(p for p in lib.iterdir() if p.is_dir())
-    if not sub:
-        return False
-    sp = sub[0] / "site-packages"
+    # 找 venv 的 site-packages 目录 (Windows: Lib/site-packages; 其它: lib/pythonX.Y/site-packages)
+    if IS_WINDOWS:
+        sp = d / "Lib" / "site-packages"
+    else:
+        lib = d / "lib"
+        if not lib.exists():
+            return False
+        sub = sorted(p for p in lib.iterdir() if p.is_dir())
+        if not sub:
+            return False
+        sp = sub[0] / "site-packages"
     sp.mkdir(parents=True, exist_ok=True)
     try:
         subprocess.run(
@@ -629,7 +727,7 @@ def env_create(req: EnvCreateReq, _: None = Depends(auth)):
         raise HTTPException(status_code=500, detail="venv 创建失败: 无法在环境中安装 pip")
     # 升级 pip (若 venv 自带)
     try:
-        subprocess.run([str(d / 'bin' / 'python'), "-m", "pip", "install", "--upgrade", "pip"],
+        subprocess.run([str(venv_python(d)), "-m", "pip", "install", "--upgrade", "pip"],
                        capture_output=True, text=True, timeout=120)
     except Exception:
         pass
@@ -640,7 +738,7 @@ def env_create(req: EnvCreateReq, _: None = Depends(auth)):
 def env_run(req: EnvRunReq, _: None = Depends(auth)):
     """在指定 venv 中执行 shell 命令 (SSE 流式)。"""
     d = env_dir(req.name)
-    if not (d / "bin" / "python").exists():
+    if not venv_python(d).exists():
         raise HTTPException(status_code=404, detail=f"环境 {req.name} 不存在")
     task_id = uuid.uuid4().hex[:8]
     root = ws_root(req.workspace).resolve()
@@ -650,15 +748,15 @@ def env_run(req: EnvRunReq, _: None = Depends(auth)):
     except ValueError:
         raise HTTPException(status_code=400, detail="cwd escapes workspace")
     env = os.environ.copy()
-    bin_dir = str(d / "bin")
+    bin_dir = str(d / venv_bin_dir(d))
     env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
     env["VIRTUAL_ENV"] = str(d)
     log.info("env-run task=%s env=%s cmd=%s", task_id, req.name, req.cmd)
     try:
         proc = subprocess.Popen(
-            ["bash", "-lc", req.cmd],
+            shell_cmd_prefix() + [req.cmd],
             cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=env, start_new_session=True,
+            env=env, **popen_kwargs(),
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"start failed: {e}")
@@ -669,7 +767,9 @@ def env_run(req: EnvRunReq, _: None = Depends(auth)):
 def env_pip(req: EnvPipReq, _: None = Depends(auth)):
     """在指定 venv 中管理 pip 包 (SSE 流式)。"""
     d = env_dir(req.name)
-    pip = str(d / "bin" / "python") + " -m pip"
+    py = venv_python(d)
+    if not py.exists():
+        raise HTTPException(status_code=404, detail=f"环境 {req.name} 不存在")
     if req.action == "install":
         if not req.packages and not req.extra:
             raise HTTPException(status_code=400, detail="install 需指定 packages 或 extra")
@@ -689,13 +789,13 @@ def env_pip(req: EnvPipReq, _: None = Depends(auth)):
     else:
         raise HTTPException(status_code=400, detail=f"未知 action: {req.action}")
     task_id = uuid.uuid4().hex[:8]
-    cmd = f"{pip} {' '.join(parts)}"
+    cmd = [str(py), "-m", "pip"] + parts
     log.info("env-pip task=%s env=%s action=%s", task_id, req.name, req.action)
     try:
         proc = subprocess.Popen(
-            ["bash", "-lc", cmd],
+            cmd,
             cwd=str(d), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **popen_kwargs(),
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"start failed: {e}")

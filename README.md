@@ -43,6 +43,8 @@ cp deva-server/config.json.example deva-server/config.json
 nohup python3 deva-server/server.py > deva-server/run.out 2>&1 &
 ```
 
+> Windows 服务端（分支 `windows-support`）：`py -m pip install fastapi uvicorn pydantic python-multipart` 后 `py deva-server/server.py` 即可。自动用 `cmd /c`、`taskkill /T`，`deva status` 会显示 Windows 10/11 版本详情。
+
 ### 客户端
 
 ```bash

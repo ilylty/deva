@@ -41,6 +41,15 @@ def cmd_status(args):
         _die(str(e))
     cfg = config.load()
     print(f"deva-server: {data.get('version','?')}  ok")
+    pf = data.get("platform") or {}
+    if pf:
+        os_line = pf.get("os_detail") or pf.get("os") or "?"
+        machine = pf.get("machine") or ""
+        print(f"server os:   {os_line}" + (f"  [{machine}]" if machine else ""))
+        # Windows 额外详情 (10/11 版本号、构建号)
+        if pf.get("win_ver"):
+            extra = [x for x in (pf.get("service_pack"), pf.get("product_type")) if x]
+            print(f"  windows:   {pf['win_ver']}" + (" · " + " · ".join(extra) if extra else ""))
     print(f"url:       {cfg['url']}")
     print(f"workspace: {cfg['workspace']}")
     print(f"token:     {cfg['token'][:4]}***")
@@ -369,7 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log-file", help="日志写入文件(append, DEBUG 级), 便于排查")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("status", help="连通性 + 服务端版本")
+    sp = sub.add_parser("status", help="连通性 + 服务端版本 + OS 信息")
     sp.set_defaults(func=cmd_status)
 
     sp = sub.add_parser("gpu", help="设备A GPU 状态 (nvidia-smi)")
