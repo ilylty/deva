@@ -125,11 +125,12 @@ nohup python3 /opt/deva/server.py > /opt/deva/run.out 2>&1 &
 
 ```python
 # ============================================================
-# deva 服务端 · Colab 一键部署
+# deva 服务端 · Colab 一键部署 (前台阻断)
 # 端口: 18080    Token: d3vA-c0l4b-18080
-# 运行后往下看「Your deva tunnel URL」那行, 复制到本机 config 的 url
+# 本块内 os.execv 交出进程, 服务端直接占用本单元格输出 (Ctrl+C / 停止单元格 = 停服务)
+# 起来后看输出里的「Your deva tunnel URL」, 复制到本机
 # ============================================================
-import os, json, subprocess
+import os, json, subprocess, sys
 
 DEVA_PORT   = 18080
 DEVA_TOKEN  = "d3vA-c0l4b-18080"          # 客户端连接用的 token
@@ -137,12 +138,6 @@ DEVA_DIR    = "/content/deva"
 REPO_URL    = "https://github.com/ilylty/deva.git"
 REPO_REF    = "main"                       # 分支/标签/commit
 
-# 1) 装依赖
-subprocess.run("pip install -q fastapi uvicorn pydantic python-multipart",
-               shell=True, check=True)
-
-# 2) 用 git 拉代码 (整包, 不用 curl 逐文件下载)
-#    已存在就 fetch + 强制切到目标 ref, 避免残留旧模块或本地改动。
 def sh(cmd, cwd=None, check=True):
     r = subprocess.run(cmd, cwd=cwd, shell=True, capture_output=True, text=True)
     if check and r.returncode != 0:
@@ -150,12 +145,13 @@ def sh(cmd, cwd=None, check=True):
         raise SystemExit(f"command failed: {cmd}")
     return r
 
-# 同一运行时反复重跑时, 清掉可能损坏的 venv
-subprocess.run(f"rm -rf {DEVA_DIR}/envs", shell=True)
+# 1) 装依赖
+sh("pip install -q fastapi uvicorn pydantic python-multipart")
 
+# 2) 用 git 拉代码 (整包, 不用 curl 逐文件)
+subprocess.run(f"rm -rf {DEVA_DIR}/envs", shell=True)   # 同运行时重跑, 清可能损坏的 venv
 if os.path.isdir(f"{DEVA_DIR}/.git"):
     sh(f"git -C {DEVA_DIR} fetch --depth 1 origin {REPO_REF}")
-    sh(f"git -C {DEVA_DIR} checkout -f FETCH_HEAD")
     sh(f"git -C {DEVA_DIR} reset --hard FETCH_HEAD")
     sh(f"git -C {DEVA_DIR} clean -fdx -e envs -e workspaces -e logs -e manifests "
        f"-e tasks.db -e config.json -e run.out -e '*.log'")
@@ -167,9 +163,11 @@ serv = f"{DEVA_DIR}/deva-server"
 rev = sh(f"git -C {DEVA_DIR} rev-parse --short HEAD").stdout.strip()
 print(f"repo: {REPO_URL}  ref={REPO_REF}  commit={rev}")
 
-# 自检: 包能导入 (缺文件/拼错模块名会在这里立刻暴露)
+# 自检: 缺文件/拼错模块名立刻暴露, 不要等到 execv 之后才发现
 chk = sh("python3 -c 'import server, deva_server.app'", cwd=serv, check=False)
-print("import self-check:", "OK" if chk.returncode == 0 else "FAIL\n" + chk.stderr[-800:])
+if chk.returncode != 0:
+    print("import self-check: FAIL\n" + chk.stderr[-1200:])
+    raise SystemExit("服务端包导入失败, 已中止 (未启动)")
 
 # 3) 写 config.json (监听 0.0.0.0:18080)
 config = {
@@ -183,11 +181,12 @@ config = {
 }
 open(f"{serv}/config.json", "w").write(json.dumps(config, indent=2))
 
-# 4) 后台启动服务端 (不要用 !python3 server.py, 会阻塞 notebook)
-subprocess.Popen(f"python3 {serv}/server.py --config {serv}/config.json "
-                 f"> {serv}/run.out 2>&1", shell=True, start_new_session=True)
-import time; time.sleep(3)
-print(open(f"{serv}/run.out").read()[-800:])
+# 4) 前台阻断启动: 用 execv 把当前进程换成服务端, 输出留在本单元格。
+#    不用 Popen/start_new_session —— 后台进程会脱离单元格, 停止运行时杀不掉。
+os.chdir(serv)
+sys.stdout.flush(); sys.stderr.flush()
+os.execv(sys.executable, [sys.executable, f"{serv}/server.py",
+                          "--config", f"{serv}/config.json"])
 ```
 
 > 说明：
@@ -197,7 +196,40 @@ print(open(f"{serv}/run.out").read()[-800:])
 >   拉完跑一次 `import` 自检，缺文件立刻暴露。
 > - 反复重跑安全: `reset --hard` + `clean -fdx` 会清掉旧模块，但保留 `envs/`、
 >   `workspaces/`、`logs/`、`manifests/`、`tasks.db`、`config.json`、`run.out`。
+> - **前台阻断运行**：最后一步用 `os.execv` 把当前进程替换成服务端，日志直接打在这个
+>   单元格里。不会产生脱离单元格的后台进程，停止运行（或 Ctrl+C）即停止服务。
+>   因为单元格被占用，隧道要另开一个单元格跑（见下方 cloudflared 块）。
 > - **安全**：此 token 为示例值，生产请改成强随机串；Colab 公网暴露等于把机器执行权限交给持有 token 的人。
+
+**第 2 个单元格：cloudflared 隧道（同样前台阻断）**
+
+```python
+# 单独一个单元格: 前台跑 cloudflared, 输出留在本单元格
+# 拿到 https://xxx.trycloudflare.com 后填到本机 deva device add --url
+import os, sys, subprocess
+
+DEVA_PORT = 18080
+
+if not os.path.exists("/content/cloudflared"):
+    subprocess.run("curl -sL -o /content/cloudflared "
+                   "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+                   shell=True, check=True)
+    subprocess.run("chmod +x /content/cloudflared", shell=True, check=True)
+
+# 临时隧道 (随机域名):
+argv = ["/content/cloudflared", "tunnel", "--url", f"http://localhost:{DEVA_PORT}",
+        "--no-autoupdate"]
+# 具名隧道 (固定域名): 换成下面这行, 需先在 Colab 外部完成 cloudflared login 并拿 tunnel UUID
+# argv = ["/content/cloudflared", "tunnel", "--url", f"http://localhost:{DEVA_PORT}",
+#         "--no-autoupdate", "run", "<TUNNEL-UUID>"]
+
+sys.stdout.flush()
+os.execv(argv[0], argv)
+```
+
+> 两个单元格各占一个前台进程：停服务就停第 1 个单元格，断隧道就停第 2 个。
+> 临时隧道每次重启域名都会变，拿到新地址后重跑本机
+> `deva device add NAME --url ... --token ... --use`。
 
 ### 1.8 Windows 服务端部署
 
