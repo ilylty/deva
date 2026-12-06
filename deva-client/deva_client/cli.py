@@ -144,9 +144,17 @@ def _register(sub):
     _add_device_flag(sp)
     sp.set_defaults(func=files.run_cat)
 
-    sp = sub.add_parser("fetch", help="从远端拉文件/目录到本地")
+    sp = sub.add_parser("fetch", help="从远端拉文件/目录到本地 (大文件分块并行)")
     sp.add_argument("remote_path", help="相对 workspace 的远端路径")
     sp.add_argument("local_path", nargs="?", help="本地保存路径 (默认同名)")
+    sp.add_argument("-j", "--jobs", type=int, help="分块下载并发线程数 (默认设备配置)")
+    sp.add_argument("--chunk-threshold", dest="chunk_threshold", type=int, metavar="BYTES",
+                    help="超过该大小走分块并行下载 (默认 8MiB)")
+    sp.add_argument("--chunk-size", dest="chunk_size", type=int, metavar="BYTES",
+                    default=4 * 1024 * 1024, help="分块大小 (默认 4MiB)")
+    sp.add_argument("--retries", type=int, default=3, metavar="N",
+                    help="单块重试次数 (默认 3)")
+    sp.add_argument("--timeout", type=float, default=600.0, help="单请求超时秒数")
     _add_device_flag(sp)
     sp.set_defaults(func=files.run_fetch)
 

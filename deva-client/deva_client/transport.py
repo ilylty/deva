@@ -235,7 +235,7 @@ class Transport:
         return self._json("DELETE", "/rm", params={"workspace": workspace, "path": path})
 
     def download_file(self, workspace, path, local_path):
-        """流式下载到 local_path, 返回 (size, content_type)。"""
+        """流式下载到 local_path, 返回 (size, content_type)。单连接, 大文件请用 chunked.py。"""
         url = self.url + "/download?" + urlencode({"workspace": workspace, "path": path})
         req = urllib.request.Request(url, method="GET", headers=self._headers())
         log.debug(">> GET %s -> %s", url, local_path)
@@ -250,3 +250,23 @@ class Transport:
                     f.write(chunk)
                     total += len(chunk)
         return total, ctype
+
+    # ---------- 分片下载 ----------
+    def download_stat(self, workspace, path):
+        """返回 {type, size, mtime}。"""
+        return self._json("GET", "/download/stat",
+                          params={"workspace": workspace, "path": path})
+
+    def download_range(self, workspace, path, start, length) -> bytes:
+        """取 [start, start+length)。失败抛 DevaError, 由调用方重试。"""
+        url = self.url + "/download/range?" + urlencode({
+            "workspace": workspace, "path": path,
+            "start": start, "length": length,
+        })
+        req = urllib.request.Request(url, method="GET", headers=self._headers())
+        with self._open(req, timeout=300, label="GET /download/range") as r:
+            data = r.read()
+        if len(data) != length:
+            # 服务端会截到文件末尾, 但请求区间应该在范围内
+            log.warning("range %s+%s 返回 %d 字节", start, length, len(data))
+        return data

@@ -53,6 +53,32 @@ class FileService:
         return {"content": p.read_text(errors="replace"), "path": path}
 
     # ---------- download ----------
+    def stat(self, workspace: str, path: str) -> dict:
+        """供客户端决定直拉还是分片并行。"""
+        p = self.resolve(workspace, path)
+        if not p.exists():
+            raise FileError("no such path")
+        if p.is_dir():
+            return {"path": path, "type": "dir", "size": 0}
+        st = p.stat()
+        return {"path": path, "type": "file", "size": st.st_size,
+                "mtime": st.st_mtime}
+
+    def read_range(self, workspace: str, path: str, start: int, length: int) -> bytes:
+        """读取 [start, start+length) 区间。分块下载的基本单元。"""
+        if start < 0 or length <= 0:
+            raise FileError(f"非法区间: start={start} length={length}")
+        p = self.resolve(workspace, path)
+        if not p.is_file():
+            raise FileError("no such file")
+        size = p.stat().st_size
+        if start >= size:
+            raise FileError(f"start {start} 超出文件大小 {size}")
+        length = min(length, size - start)
+        with open(p, "rb") as f:
+            f.seek(start)
+            return f.read(length)
+
     def is_file(self, workspace: str, path: str) -> bool:
         return self.resolve(workspace, path).is_file()
 
