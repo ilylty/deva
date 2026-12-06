@@ -24,4 +24,7 @@ venv/
 # 测试临时产物
 .e2e/
 .importcheck/
+.t/
+.dl/
+.colabtest/
 *.assembling
