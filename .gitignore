@@ -5,6 +5,7 @@ deva-server/logs/
 deva-server/manifests/
 deva-server/workspaces/
 deva-server/envs/
+deva-server/.upload_tmp/
 deva-server/run.out
 deva-server/config.json
 
@@ -19,3 +20,11 @@ venv/
 
 # 本地配置
 .deva/
+
+# 测试临时产物
+.e2e/
+.importcheck/
+.t/
+.dl/
+.colabtest/
+*.assembling
