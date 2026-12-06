@@ -134,41 +134,41 @@ import os, json, subprocess
 DEVA_PORT   = 18080
 DEVA_TOKEN  = "d3vA-c0l4b-18080"          # 客户端连接用的 token
 DEVA_DIR    = "/content/deva"
-REPO_RAW    = "https://raw.githubusercontent.com/ilylty/deva/main/deva-server"
+REPO_URL    = "https://github.com/ilylty/deva.git"
+REPO_REF    = "main"                       # 分支/标签/commit
 
 # 1) 装依赖
 subprocess.run("pip install -q fastapi uvicorn pydantic python-multipart",
                shell=True, check=True)
 
-# 2) 下载服务端代码 (server.py + deva_server/ 整包)
-#    服务端已拆包, 只拷 server.py 会启动失败。
-import shutil
-os.makedirs(DEVA_DIR, exist_ok=True)
-shutil.rmtree(f"{DEVA_DIR}/deva_server", ignore_errors=True)      # 清旧包, 避免残留旧模块
-shutil.rmtree(f"{DEVA_DIR}/envs", ignore_errors=True)             # 清可能损坏的旧 venv
-os.makedirs(f"{DEVA_DIR}/deva_server", exist_ok=True)
+# 2) 用 git 拉代码 (整包, 不用 curl 逐文件下载)
+#    已存在就 fetch + 强制切到目标 ref, 避免残留旧模块或本地改动。
+def sh(cmd, cwd=None, check=True):
+    r = subprocess.run(cmd, cwd=cwd, shell=True, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        print(r.stdout[-500:], r.stderr[-800:])
+        raise SystemExit(f"command failed: {cmd}")
+    return r
 
-# 包内模块清单 (新增模块需同步维护)
-MODULES = [
-    "__init__.py", "app.py", "responses.py",
-    "infra/__init__.py", "infra/settings.py", "infra/paths.py", "infra/security.py",
-    "infra/taskdb.py", "infra/procs.py", "infra/platform_info.py", "infra/logging_setup.py",
-    "services/__init__.py", "services/tasks.py", "services/envs.py", "services/sync.py",
-    "services/chunks.py", "services/files.py", "services/gpu.py", "services/sse.py",
-    "routes/__init__.py", "routes/tasks.py", "routes/envs.py", "routes/sync.py",
-    "routes/files.py",
-]
-subprocess.run(f"curl -sL -o server.py {REPO_RAW}/server.py",
-               cwd=DEVA_DIR, shell=True, check=True)
-for rel in MODULES:
-    dest = f"{DEVA_DIR}/deva_server/{rel}"
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    subprocess.run(f"curl -sL -o {dest} {REPO_RAW}/deva_server/{rel}",
-                   shell=True, check=True)
+# 同一运行时反复重跑时, 清掉可能损坏的 venv
+subprocess.run(f"rm -rf {DEVA_DIR}/envs", shell=True)
 
-# 自检: 包能导入 (模块名拼错会在这里立刻暴露, 不用等启动失败)
-chk = subprocess.run("python3 -c 'import server, deva_server.app'",
-                     cwd=DEVA_DIR, shell=True, capture_output=True, text=True)
+if os.path.isdir(f"{DEVA_DIR}/.git"):
+    sh(f"git -C {DEVA_DIR} fetch --depth 1 origin {REPO_REF}")
+    sh(f"git -C {DEVA_DIR} checkout -f FETCH_HEAD")
+    sh(f"git -C {DEVA_DIR} reset --hard FETCH_HEAD")
+    sh(f"git -C {DEVA_DIR} clean -fdx -e envs -e workspaces -e logs -e manifests "
+       f"-e tasks.db -e config.json -e run.out -e '*.log'")
+else:
+    sh(f"rm -rf {DEVA_DIR}")
+    sh(f"git clone --depth 1 --branch {REPO_REF} {REPO_URL} {DEVA_DIR}")
+
+serv = f"{DEVA_DIR}/deva-server"
+rev = sh(f"git -C {DEVA_DIR} rev-parse --short HEAD").stdout.strip()
+print(f"repo: {REPO_URL}  ref={REPO_REF}  commit={rev}")
+
+# 自检: 包能导入 (缺文件/拼错模块名会在这里立刻暴露)
+chk = sh("python3 -c 'import server, deva_server.app'", cwd=serv, check=False)
 print("import self-check:", "OK" if chk.returncode == 0 else "FAIL\n" + chk.stderr[-800:])
 
 # 3) 写 config.json (监听 0.0.0.0:18080)
@@ -176,24 +176,27 @@ config = {
     "token": DEVA_TOKEN,
     "host": "0.0.0.0",
     "port": DEVA_PORT,
-    "work_root": f"{DEVA_DIR}/workspaces",
-    "logs_dir": f"{DEVA_DIR}/logs",
-    "db_path": f"{DEVA_DIR}/tasks.db",
-    "manifests_dir": f"{DEVA_DIR}/manifests",
+    "work_root": f"{serv}/workspaces",
+    "logs_dir": f"{serv}/logs",
+    "db_path": f"{serv}/tasks.db",
+    "manifests_dir": f"{serv}/manifests",
 }
-open(f"{DEVA_DIR}/config.json", "w").write(json.dumps(config, indent=2))
+open(f"{serv}/config.json", "w").write(json.dumps(config, indent=2))
 
 # 4) 后台启动服务端 (不要用 !python3 server.py, 会阻塞 notebook)
-subprocess.Popen(f"python3 {DEVA_DIR}/server.py > {DEVA_DIR}/run.out 2>&1",
-                 shell=True, start_new_session=True)
+subprocess.Popen(f"python3 {serv}/server.py --config {serv}/config.json "
+                 f"> {serv}/run.out 2>&1", shell=True, start_new_session=True)
 import time; time.sleep(3)
-print(open(f"{DEVA_DIR}/run.out").read()[-800:])
+print(open(f"{serv}/run.out").read()[-800:])
 ```
 
 > 说明：
 > - Colab 运行时是临时的，重启后需重跑代码块；token 与端口已固定，本机配置一次即可。
-> - 第 2 步现在会拉 `server.py` + 整个 `deva_server/` 包（模块清单写死在 `MODULES` 里，
->   新增模块需同步维护）。拉完会跑一次 `import` 自检，拼错的模块名立刻暴露。
+> - 第 2 步用 `git clone --depth 1`（或已 clone 过则 `fetch` + `reset --hard`）拉整个仓库，
+>   不再逐文件 curl。新增服务端模块无需改这段代码，且会打印实际 commit hash。
+>   拉完跑一次 `import` 自检，缺文件立刻暴露。
+> - 反复重跑安全: `reset --hard` + `clean -fdx` 会清掉旧模块，但保留 `envs/`、
+>   `workspaces/`、`logs/`、`manifests/`、`tasks.db`、`config.json`、`run.out`。
 > - **安全**：此 token 为示例值，生产请改成强随机串；Colab 公网暴露等于把机器执行权限交给持有 token 的人。
 
 ### 1.8 Windows 服务端部署
