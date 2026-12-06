@@ -35,6 +35,8 @@ deva/
 │       ├── api.py         # 兼容层：旧 Client 名 → Transport
 │       ├── sync.py        # 兼容层：旧 scan 接口
 │       └── cli.py         # 只做参数解析 + 分发，无业务逻辑
+├── deploy/
+│   └── deva.ipynb         # Colab 一键部署 notebook (cf tun + run deva)
 └── deva-server/
     ├── server.py          # 启动器：读配置 → build_app → uvicorn
     └── deva_server/

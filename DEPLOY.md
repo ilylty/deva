@@ -119,117 +119,39 @@ nohup python3 /opt/deva/server.py > /opt/deva/run.out 2>&1 &
 
 > 崩溃恢复：服务端启动时把 `running` 状态的历史任务标记为 `interrupted`，避免僵尸状态。
 
-### 1.7 Colab 快速部署（一键代码块）
+### 1.7 Colab 快速部署
 
-在 Google Colab 新建 notebook，**整段复制下面的代码块运行**，即可拉起 deva 服务端并通过 `cloudflared` 暴露公网地址。端口固定 `18080`，token 直接写在代码里（`d3vA-c0l4b-18080`）。
+直接用 `deploy/deva.ipynb`，上传到 Colab 或
+[在 Colab 打开](https://colab.research.google.com/github/ilylty/deva/blob/main/deploy/deva.ipynb)。
 
-```python
-# ============================================================
-# deva 服务端 · Colab 一键部署 (前台阻断)
-# 端口: 18080    Token: d3vA-c0l4b-18080
-# 本块内 os.execv 交出进程, 服务端直接占用本单元格输出 (Ctrl+C / 停止单元格 = 停服务)
-# 起来后看输出里的「Your deva tunnel URL」, 复制到本机
-# ============================================================
-import os, json, subprocess, sys
+notebook 有两个单元格：
 
-DEVA_PORT   = 18080
-DEVA_TOKEN  = "d3vA-c0l4b-18080"          # 客户端连接用的 token
-DEVA_DIR    = "/content/deva"
-REPO_URL    = "https://github.com/ilylty/deva.git"
-REPO_REF    = "main"                       # 分支/标签/commit
+| 单元格 | 作用 |
+|--------|------|
+| `cf tun` | 装 cloudflared 并用 tunnel token 建立固定域名隧道 |
+| `run deva` | `git clone/fetch` 拉代码 → `import` 自检 → 写 config → `%cd` 后前台跑服务端 |
 
-def sh(cmd, cwd=None, check=True):
-    r = subprocess.run(cmd, cwd=cwd, shell=True, capture_output=True, text=True)
-    if check and r.returncode != 0:
-        print(r.stdout[-500:], r.stderr[-800:])
-        raise SystemExit(f"command failed: {cmd}")
-    return r
+参数都在单元格顶部用 `#@param` 声明，Colab 会渲染成表单，不用改代码：
 
-# 1) 装依赖
-sh("pip install -q fastapi uvicorn pydantic python-multipart")
+- `run deva`: `DEVA_PORT`(18080)、`DEVA_TOKEN`、`DEVA_DIR`、`REPO_URL`、`REPO_REF`
+- `cf tun`: `cf_tunnel_apikey`（Cloudflare Zero Trust 里创建的 tunnel token）
 
-# 2) 用 git 拉代码 (整包, 不用 curl 逐文件)
-subprocess.run(f"rm -rf {DEVA_DIR}/envs", shell=True)   # 同运行时重跑, 清可能损坏的 venv
-if os.path.isdir(f"{DEVA_DIR}/.git"):
-    sh(f"git -C {DEVA_DIR} fetch --depth 1 origin {REPO_REF}")
-    sh(f"git -C {DEVA_DIR} reset --hard FETCH_HEAD")
-    sh(f"git -C {DEVA_DIR} clean -fdx -e envs -e workspaces -e logs -e manifests "
-       f"-e tasks.db -e config.json -e run.out -e '*.log'")
-else:
-    sh(f"rm -rf {DEVA_DIR}")
-    sh(f"git clone --depth 1 --branch {REPO_REF} {REPO_URL} {DEVA_DIR}")
+要点：
 
-serv = f"{DEVA_DIR}/deva-server"
-rev = sh(f"git -C {DEVA_DIR} rev-parse --short HEAD").stdout.strip()
-print(f"repo: {REPO_URL}  ref={REPO_REF}  commit={rev}")
+- **用 git 拉代码，不逐文件 curl**。`REPO_REF` 可填分支/标签/commit，
+  `git fetch + reset --hard` 保证整包原子同步；`clean -fdx` 清旧模块，
+  但保留 `envs/`、`workspaces/`、`logs/`、`manifests/`、`tasks.db`、`config.json`、`run.out`。
+- **`%cd` 而不是 `cd`**：`%cd` 改的是 kernel 的真实工作目录，`!python3 server.py`
+  才能找到 `config.json` 并稳定输出到本单元格。
+- 前面有 `import server, deva_server.app` 自检，缺文件或模块名拼错会立刻中止，
+  不会拉起一个半死的服务端。
+- 服务端在前台占用该单元格，停止运行即停服务。因为单元格被占用，隧道用另一个
+  单元格（`cf tun`）跑。
+- 隧道地址固定后，本机只需配置一次：
+  `deva device add colab --url https://你的域名 --token d3vA-c0l4b-18080 --use`
 
-# 自检: 缺文件/拼错模块名立刻暴露, 不要等到 execv 之后才发现
-chk = sh("python3 -c 'import server, deva_server.app'", cwd=serv, check=False)
-if chk.returncode != 0:
-    print("import self-check: FAIL\n" + chk.stderr[-1200:])
-    raise SystemExit("服务端包导入失败, 已中止 (未启动)")
-
-# 3) 写 config.json (监听 0.0.0.0:18080)
-config = {
-    "token": DEVA_TOKEN,
-    "host": "0.0.0.0",
-    "port": DEVA_PORT,
-    "work_root": f"{serv}/workspaces",
-    "logs_dir": f"{serv}/logs",
-    "db_path": f"{serv}/tasks.db",
-    "manifests_dir": f"{serv}/manifests",
-}
-open(f"{serv}/config.json", "w").write(json.dumps(config, indent=2))
-
-# 4) 前台阻断启动: 用 execv 把当前进程换成服务端, 输出留在本单元格。
-#    不用 Popen/start_new_session —— 后台进程会脱离单元格, 停止运行时杀不掉。
-os.chdir(serv)
-sys.stdout.flush(); sys.stderr.flush()
-os.execv(sys.executable, [sys.executable, f"{serv}/server.py",
-                          "--config", f"{serv}/config.json"])
-```
-
-> 说明：
-> - Colab 运行时是临时的，重启后需重跑代码块；token 与端口已固定，本机配置一次即可。
-> - 第 2 步用 `git clone --depth 1`（或已 clone 过则 `fetch` + `reset --hard`）拉整个仓库，
->   不再逐文件 curl。新增服务端模块无需改这段代码，且会打印实际 commit hash。
->   拉完跑一次 `import` 自检，缺文件立刻暴露。
-> - 反复重跑安全: `reset --hard` + `clean -fdx` 会清掉旧模块，但保留 `envs/`、
->   `workspaces/`、`logs/`、`manifests/`、`tasks.db`、`config.json`、`run.out`。
-> - **前台阻断运行**：最后一步用 `os.execv` 把当前进程替换成服务端，日志直接打在这个
->   单元格里。不会产生脱离单元格的后台进程，停止运行（或 Ctrl+C）即停止服务。
->   因为单元格被占用，隧道要另开一个单元格跑（见下方 cloudflared 块）。
-> - **安全**：此 token 为示例值，生产请改成强随机串；Colab 公网暴露等于把机器执行权限交给持有 token 的人。
-
-**第 2 个单元格：cloudflared 隧道（同样前台阻断）**
-
-```python
-# 单独一个单元格: 前台跑 cloudflared, 输出留在本单元格
-# 拿到 https://xxx.trycloudflare.com 后填到本机 deva device add --url
-import os, sys, subprocess
-
-DEVA_PORT = 18080
-
-if not os.path.exists("/content/cloudflared"):
-    subprocess.run("curl -sL -o /content/cloudflared "
-                   "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-                   shell=True, check=True)
-    subprocess.run("chmod +x /content/cloudflared", shell=True, check=True)
-
-# 临时隧道 (随机域名):
-argv = ["/content/cloudflared", "tunnel", "--url", f"http://localhost:{DEVA_PORT}",
-        "--no-autoupdate"]
-# 具名隧道 (固定域名): 换成下面这行, 需先在 Colab 外部完成 cloudflared login 并拿 tunnel UUID
-# argv = ["/content/cloudflared", "tunnel", "--url", f"http://localhost:{DEVA_PORT}",
-#         "--no-autoupdate", "run", "<TUNNEL-UUID>"]
-
-sys.stdout.flush()
-os.execv(argv[0], argv)
-```
-
-> 两个单元格各占一个前台进程：停服务就停第 1 个单元格，断隧道就停第 2 个。
-> 临时隧道每次重启域名都会变，拿到新地址后重跑本机
-> `deva device add NAME --url ... --token ... --use`。
+> 服务端已拆包（`deva-server/deva_server/`），**只拷 `server.py` 会启动失败**，
+> 必须整包。git 方式天然满足这点。
 
 ### 1.8 Windows 服务端部署
 
