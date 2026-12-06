@@ -38,18 +38,26 @@ python3 -m venv /opt/deva-venv
 
 ### 1.3 放置服务端文件
 
-把 `deva-server/` 目录（含 `server.py` 与 `config.json`）放到服务器，例如 `/opt/deva/`：
+把 `deva-server/` 目录（含 `server.py`、`deva_server/` 包与 `config.json`）放到服务器，例如 `/opt/deva/`：
 
 ```
 /opt/deva/
-├── server.py
+├── server.py        # 启动器（读配置 → build_app → uvicorn）
+├── deva_server/     # 服务端代码包（必须与 server.py 同级）
+│   ├── app.py
+│   ├── routes/      # HTTP 端点
+│   ├── services/    # 业务逻辑（任务/环境/同步/分片/文件/GPU）
+│   └── infra/       # 配置/路径安全/鉴权/SQLite/进程/平台
 ├── config.json
 ├── workspaces/      # 各 workspace 的工作目录 (自动创建)
+├── .upload_tmp/     # 分片上传临时块 (自动创建, 拼合后自清)
 ├── logs/            # 任务日志 (自动创建)
 ├── envs/            # venv 环境 (自动创建, 不被 sync 删除)
 ├── manifests/       # 同步清单 (自动创建)
 └── deva-server.log  # 轮转日志
 ```
+
+> 必须整包拷贝。只拷 `server.py` 会启动失败（旧版单文件已拆包）。
 
 ### 1.4 配置 `config.json`
 
@@ -121,23 +129,47 @@ nohup python3 /opt/deva/server.py > /opt/deva/run.out 2>&1 &
 # 端口: 18080    Token: d3vA-c0l4b-18080
 # 运行后往下看「Your deva tunnel URL」那行, 复制到本机 config 的 url
 # ============================================================
-import os, json, subprocess, textwrap, getpass
+import os, json, subprocess
 
 DEVA_PORT   = 18080
 DEVA_TOKEN  = "d3vA-c0l4b-18080"          # 客户端连接用的 token
 DEVA_DIR    = "/content/deva"
+REPO_RAW    = "https://raw.githubusercontent.com/ilylty/deva/main/deva-server"
 
 # 1) 装依赖
-subprocess.run("pip install -q fastapi uvicorn pydantic python-multipart", shell=True, check=True)
+subprocess.run("pip install -q fastapi uvicorn pydantic python-multipart",
+               shell=True, check=True)
 
-# 2) 下载 server.py (每次重跑都拉 GitHub main 最新版, 修复会自动生效)
+# 2) 下载服务端代码 (server.py + deva_server/ 整包)
+#    服务端已拆包, 只拷 server.py 会启动失败。
 import shutil
-shutil.rmtree(f"{DEVA_DIR}/envs", ignore_errors=True)   # 清掉可能损坏的旧 venv
 os.makedirs(DEVA_DIR, exist_ok=True)
-subprocess.run(
-    "curl -L -o server.py https://raw.githubusercontent.com/ilylty/deva/main/deva-server/server.py",
-    cwd=DEVA_DIR, shell=True, check=True,
-)
+shutil.rmtree(f"{DEVA_DIR}/deva_server", ignore_errors=True)      # 清旧包, 避免残留旧模块
+shutil.rmtree(f"{DEVA_DIR}/envs", ignore_errors=True)             # 清可能损坏的旧 venv
+os.makedirs(f"{DEVA_DIR}/deva_server", exist_ok=True)
+
+# 包内模块清单 (新增模块需同步维护)
+MODULES = [
+    "__init__.py", "app.py", "responses.py",
+    "infra/__init__.py", "infra/settings.py", "infra/paths.py", "infra/security.py",
+    "infra/taskdb.py", "infra/procs.py", "infra/platform_info.py", "infra/logging_setup.py",
+    "services/__init__.py", "services/tasks.py", "services/envs.py", "services/sync.py",
+    "services/chunks.py", "services/files.py", "services/gpu.py", "services/sse.py",
+    "routes/__init__.py", "routes/tasks.py", "routes/envs.py", "routes/sync.py",
+    "routes/files.py",
+]
+subprocess.run(f"curl -sL -o server.py {REPO_RAW}/server.py",
+               cwd=DEVA_DIR, shell=True, check=True)
+for rel in MODULES:
+    dest = f"{DEVA_DIR}/deva_server/{rel}"
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    subprocess.run(f"curl -sL -o {dest} {REPO_RAW}/deva_server/{rel}",
+                   shell=True, check=True)
+
+# 自检: 包能导入 (模块名拼错会在这里立刻暴露, 不用等启动失败)
+chk = subprocess.run("python3 -c 'import server, deva_server.app'",
+                     cwd=DEVA_DIR, shell=True, capture_output=True, text=True)
+print("import self-check:", "OK" if chk.returncode == 0 else "FAIL\n" + chk.stderr[-800:])
 
 # 3) 写 config.json (监听 0.0.0.0:18080)
 config = {
@@ -151,44 +183,17 @@ config = {
 }
 open(f"{DEVA_DIR}/config.json", "w").write(json.dumps(config, indent=2))
 
-# 4) 后台启动服务端
-subprocess.Popen(
-    f"python3 {DEVA_DIR}/server.py > {DEVA_DIR}/run.out 2>&1",
-    shell=True, start_new_session=True,
-)
-print("deva server starting on port", DEVA_PORT, "...")
-
-# 5) 用 cloudflared 暴露公网隧道 (Colab 免费版无稳定公网 IP)
-subprocess.run("curl -sL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /content/cloudflared && chmod +x /content/cloudflared", shell=True, check=True)
-tunnel = subprocess.Popen(
-    f"/content/cloudflared tunnel --url http://localhost:{DEVA_PORT}",
-    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    start_new_session=True,
-)
-import time; time.sleep(8)
-# 抓隧道地址
-url = ""
-for line in tunnel.stdout:
-    if "trycloudflare.com" in line:
-        url = line.split("https://")[-1].split()[0].strip().rstrip("'\"")
-        url = "https://" + url
-        break
-print("\n========================================")
-if url:
-    print("Your deva tunnel URL:", url)
-    print(f"Token: {DEVA_TOKEN}")
-    print("\n本机客户端配置:")
-    print(f"  deva config set url {url}")
-    print(f"  deva config set token {DEVA_TOKEN}")
-else:
-    print("隧道启动较慢, 请稍候在上方日志找 trycloudflare.com 开头的地址")
-print("========================================")
+# 4) 后台启动服务端 (不要用 !python3 server.py, 会阻塞 notebook)
+subprocess.Popen(f"python3 {DEVA_DIR}/server.py > {DEVA_DIR}/run.out 2>&1",
+                 shell=True, start_new_session=True)
+import time; time.sleep(3)
+print(open(f"{DEVA_DIR}/run.out").read()[-800:])
 ```
 
 > 说明：
 > - Colab 运行时是临时的，重启后需重跑代码块；token 与端口已固定，本机配置一次即可。
-> - 若不想用 cloudflared，可把 `url` 直接设为 Colab 分配的 `https://<id>.gradio.live` 之类，原理相同。
-> - 第 2 步的 `raw` 地址需替换成你实际 repo 的 `server.py` 路径（见下方「客户端部署」前先把代码推到 GitHub）。
+> - 第 2 步现在会拉 `server.py` + 整个 `deva_server/` 包（模块清单写死在 `MODULES` 里，
+>   新增模块需同步维护）。拉完会跑一次 `import` 自检，拼错的模块名立刻暴露。
 > - **安全**：此 token 为示例值，生产请改成强随机串；Colab 公网暴露等于把机器执行权限交给持有 token 的人。
 
 ### 1.8 Windows 服务端部署
@@ -230,6 +235,8 @@ start "deva" /min py C:\deva\server.py
 可选：用 `nssm` 或计划任务把服务端做成 Windows 开机自启。暴露公网同样建议套 Cloudflare Tunnel。
 
 > **注意**：`deva exec` 的命令在 Windows 上走 `cmd /c`，因此写 POSIX 语法（`echo $HOME`、`ls`）不会工作；请写 Windows 命令（`dir`、`echo %PATH%`）。`deva status` 会显示服务端是 Windows 10 / 11 及具体版本。
+>
+> 启动器参数（Linux/Windows 通用）：`python server.py [--config FILE] [--host H] [--port P] [--reload]`。
 
 ---
 
@@ -245,32 +252,67 @@ deva status             # 验证安装
 
 客户端零第三方依赖，仅用 Python 标准库（urllib）。
 
-### 2.2 配置
+### 2.2 多设备配置
 
-首次运行会生成 `~/.deva/config.json`，或直接编辑：
+配置存在 `~/.deva/config.json`，是一个**设备注册表**：
 
 ```json
 {
-  "url": "http://8.148.29.241:27404",
-  "token": "d3vA-t0k3n-27404-2026",
-  "workspace": "default",
-  "local_root": "."
+  "active": "colab",
+  "devices": {
+    "colab": {"url": "https://a.trycloudflare.com", "token": "t1", "workspace": "bee", "sync_jobs": 8},
+    "win":   {"url": "http://8.148.29.241:27404", "token": "t2", "workspace": "default"}
+  }
 }
 ```
 
+每个设备字段：
+
 | 字段 | 说明 |
 |------|------|
-| `url` | 服务端地址（含端口）。设备A 经 Cloudflare Tunnel 暴露时填隧道地址 |
+| `url` | 服务端地址（含端口）。经 Tunnel 暴露时填隧道地址 |
 | `token` | 必须与服务端 `config.json` 的 `token` 一致 |
 | `workspace` | 默认 workspace 名 |
 | `local_root` | `deva sync` 默认本地根目录 |
+| `sync_jobs` | 该设备 sync 默认并发线程数 |
+| `timeout` | 单请求超时秒数 |
 
-命令行改配置：
+用命令管理（不要手改文件）：
 
 ```bash
-deva config set url http://<host>:<port>
-deva config set token <token>
+deva device add colab --url https://xxx --token T1 --workspace bee --jobs 8 --use
+deva device add win --copy-from colab --workspace default   # 复制 url/token, 只改 workspace
+deva device ls                                             # 带 * 的是当前 active
+deva device use colab
+deva device show colab
+deva device check                                          # 逐个探活
+deva device rm win
+deva config set sync_jobs 16
 ```
+
+设备选择优先级：
+
+```
+-d/--device NAME  >  项目 .deva/deva.toml  >  全局 active  >  唯一设备
+```
+
+`-d` 可写在子命令前后。`run`/`exec` 里 `--` 之后属于远端脚本：
+
+```bash
+deva -d colab status                      # 写在子命令前
+deva status -d colab                      # 写在子命令后
+deva run train.py -d gpu1 -- --epochs 5   # -d 归 deva
+deva run train.py -- --seed 7 -d x        # -d 归脚本, deva 不解析
+```
+
+项目钉设备（进目录自动生效）：
+
+```bash
+mkdir -p .deva && echo 'device = "gpu1"' > .deva/deva.toml
+```
+
+> 老版扁平配置（顶层直接写 `url`/`token`/...）在读取时自动包成
+> `devices["default"]`，不写盘、不丢字段；首次 `device add`/`use` 时落成新结构。
 
 ---
 
@@ -300,11 +342,21 @@ deva config set token <token>
 ### 文件
 | 命令 | 说明 |
 |------|------|
-| `deva sync [--root DIR] [--ws NAME]` | 本地 → 服务端单向镜像同步 |
+| `deva sync [--root DIR] [--ws NAME] [-j N]` | 本地 → 服务端单向镜像同步（并行） |
+| `deva sync --chunk-threshold B --chunk-size B --retries N` | 大文件分片参数（默认 8MiB/4MiB/3 次） |
 | `deva ls [path]` | 浏览服务端 workspace |
 | `deva cat <path>` | 读服务端文件 |
 | `deva fetch <remote> [local]` | 从服务端拉文件到本地 |
 | `deva rm <path> [--yes]` | 删服务端文件 |
+
+### 设备
+| 命令 | 说明 |
+|------|------|
+| `deva device ls` | 列设备（`*` 为 active） |
+| `deva device add NAME --url U --token T [--workspace W] [--jobs N] [--use]` | 注册设备 |
+| `deva device add NAME --copy-from OTHER` | 复制已有设备的 url/token |
+| `deva device use NAME` / `rm NAME` / `show NAME` / `check [NAME]` | 切换 / 删除 / 查看 / 探活 |
+| `deva -d NAME <任意命令>` | 对指定设备执行 |
 
 ### 环境管理（venv）
 | 命令 | 说明 |
@@ -316,6 +368,53 @@ deva config set token <token>
 | `deva pip <name> uninstall <pkgs>` | 卸包 |
 | `deva pip <name> show <pkgs>` | 查看包信息 |
 | `deva pip <name> freeze` | 导出已装包清单 |
+
+---
+
+## 3.5 并行同步与分片上传
+
+`deva sync` 是单向镜像（本地 → 远端），按 mtime+size 增量，并行传输：
+
+```bash
+deva sync                       # 用设备配置的 local_root
+deva sync --root . --ws myjob
+deva sync -j 16                 # 并发线程数
+deva sync --retries 5           # 单块/单文件失败重试次数（默认 3, 指数退避）
+```
+
+超过阈值（默认 8MiB）的文件自动走分片，块大小默认 4MiB：
+
+```bash
+deva sync --chunk-threshold 8388608 --chunk-size 4194304
+```
+
+分片解决的问题：
+
+| 场景 | 整文件单请求 | 分片并行 |
+|---|---|---|
+| 连接中途断 | 整个文件重传 | 只补缺块，可跨次续传 |
+| GB 级文件 | 远端内存 / 反代体积限制 | 4MiB 流式落盘，无峰值内存 |
+| 单块失败 | 整文件失败 | 该块退避重传，其它块照传 |
+| 吞吐 | 单连接 | N 块并行 |
+
+协议（客户端 `chunked.py` ↔ 服务端 `services/chunks.py`）：
+
+```
+POST   /sync/begin   登记, 返回 upload_id + 已收/缺失块 (断点续传)
+POST   /sync/part    上传一块 (幂等, 重传覆盖)
+GET    /sync/parts   查缺块
+POST   /sync/finish  拼块落盘 → 更新 manifest
+DELETE /sync/parts   放弃, 清临时块
+```
+
+- `upload_id` = SHA256(`workspace|path|size|chunk_size|mtime`)[:24]，所以重跑同一
+  个 sync 天然续传；文件内容变了 mtime 变，自动换新 upload_id。
+- 临时块放 `work_root` 同级 `.upload_tmp/<upload_id>/`，拼合成功后自动删除。
+- 服务端按 workspace 分锁 + 原子写 manifest（临时文件 + `os.replace`）。原实现是
+  「读 manifest → 改 → 写回」，并发上传会互相覆盖丢记录（下次又全量重传）。
+
+> 调参建议：Cloudflare Tunnel 下 8 线程较稳；本地直连可试 `-j 16`。出现 429 /
+> 连接重置时降到 `-j 4`。块越大越省请求数，但断线重传代价越高。
 
 ---
 

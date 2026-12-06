@@ -4,5 +4,6 @@
   "port": 8766,
   "work_root": "~/deva-server/workspaces",
   "logs_dir": "~/deva-server/logs",
-  "db_path": "~/deva-server/tasks.db"
+  "db_path": "~/deva-server/tasks.db",
+  "manifests_dir": "~/deva-server/manifests"
 }
